@@ -5,6 +5,17 @@
 from typing import Union
 import datetime
 
+# CHANGE 2026-10-31 (2): settings for the force-charge check
+# Expected house consumption per hour of today (attribute hourly_profile_kwh, 24 values, local hours)
+CONSUMPTION_PROFILE_ENTITY = "sensor.omnibattery_expected_home_consumption_profile"
+# Safety margin in kWh added to the energy the battery and house need until sunset
+FORCE_CHARGE_MARGIN_KWH = 1.0
+# Fallback if the profile is unavailable: average house load over this many minutes
+FALLBACK_LOAD_WINDOW_MIN = 60
+# CHANGE 2026-12-06 (1)(2): measured export (W, 1-minute average) above which the battery
+# is considered full/saturated, i.e. freed or used power really goes to/comes from the grid
+EXPORT_THRESHOLD_W = 100
+
 
 def _get_state(entity_id: str) -> Union[str, None]:
     """
@@ -13,9 +24,10 @@ def _get_state(entity_id: str) -> Union[str, None]:
     :param entity_id:  Name of the entity
     :return:            State if entity name is valid, else None
     """
-    # get entity domain
-    if entity_id is not None:
-        domain = entity_id.split(".")[0]
+    # CHANGE 2026-10-31 (8): fail cleanly when no entity is given
+    if entity_id is None:
+        return None
+    domain = entity_id.split(".")[0]
     try:
         entity_state = state.get(entity_id)
     except Exception as e:
@@ -191,6 +203,142 @@ def _get_time_object(input) -> datetime.time:
         return datetime.time(23, 59, 0)
 
 
+def _appliance_power(inst) -> float:
+    """
+    CHANGE 2026-10-31 (1): Actual power of an appliance in W.
+    Falls back to the defined power if no power sensor is configured or the
+    sensor is unavailable, instead of returning None and crashing the cycle.
+    """
+    defined = inst.defined_current * PvExcessControl.grid_voltage * inst.phases
+    if inst.actual_power is None:
+        return defined
+    power = _get_num_state(inst.actual_power)
+    return defined if power is None else power
+
+
+def _hours_to_sunset() -> Union[float, None]:
+    """
+    CHANGE 2026-10-31 (1): Hours until sunset, or None if the sunset sensor is unavailable.
+    """
+    try:
+        sunset_time = datetime.datetime.fromisoformat(
+            _get_state(PvExcessControl.time_of_sunset)
+        )
+        time_now = datetime.datetime.now(datetime.timezone.utc)
+        # CHANGE 2026-12-06 (3): after today's sunset, sun_next_setting points to
+        # tomorrow. Sunset has then passed for today -> 0 hours, not ~16 h.
+        if sunset_time.astimezone().date() != datetime.datetime.now().date():
+            return 0.0
+        return max(0.0, (sunset_time - time_now).total_seconds() / (60 * 60))
+    except Exception as e:
+        log.warning(f"Could not read time of sunset: {e}")
+        return None
+
+
+def _expected_usage_until_sunset() -> Union[float, None]:
+    """
+    CHANGE 2026-10-31 (2): Expected house consumption in kWh from now until sunset,
+    summed from the hourly consumption profile (current and sunset hour pro rata).
+    Returns None if the profile is unavailable or not for today.
+    """
+    hours = _hours_to_sunset()
+    if hours is None:
+        return None
+    if hours <= 0:
+        return 0.0
+    try:
+        attrs = state.getattr(CONSUMPTION_PROFILE_ENTITY)
+        profile = attrs.get("hourly_profile_kwh")
+        target_date = attrs.get("target_date")
+    except Exception as e:
+        log.warning(f"Consumption profile {CONSUMPTION_PROFILE_ENTITY} not readable: {e}")
+        return None
+    now = datetime.datetime.now()
+    if not profile or len(profile) != 24 or str(target_date) != now.date().isoformat():
+        log.warning(
+            f"Consumption profile not usable (target_date={target_date}, "
+            f"values={len(profile) if profile else 0}), using fallback."
+        )
+        return None
+    end = now + datetime.timedelta(hours=hours)
+    total = 0.0
+    t = now
+    while t < end:
+        hour_end = t.replace(minute=0, second=0, microsecond=0) + datetime.timedelta(hours=1)
+        seg_end = min(hour_end, end)
+        total += float(profile[t.hour]) * (seg_end - t).total_seconds() / 3600
+        t = seg_end
+    return total
+
+
+def _read_battery_level() -> float:
+    """
+    CHANGE 2026-10-31 (1): Home battery level in %, never None.
+    Uses the last valid value if the sensor is unavailable. Without any valid
+    value it returns 0, which keeps the conservative battery-first behaviour.
+    """
+    if PvExcessControl.home_battery_level is None:
+        return 100
+    level = _get_num_state(PvExcessControl.home_battery_level)
+    if level is None:
+        if PvExcessControl.last_battery_level is not None:
+            log.warning(
+                f"{PvExcessControl.home_battery_level} unavailable, using last value "
+                f"{PvExcessControl.last_battery_level} %"
+            )
+            return PvExcessControl.last_battery_level
+        log.warning(
+            f"{PvExcessControl.home_battery_level} unavailable and no previous value, assuming 0 %"
+        )
+        return 0
+    PvExcessControl.last_battery_level = level
+    return level
+
+
+def _track_runtime(inst) -> None:
+    """
+    CHANGE 2026-12-06 (4): count runtime from the real switch state, no matter who
+    switched (this script, a user, another automation).
+    Called every control cycle for every appliance. switch_on/switch_off of this
+    script update the state themselves; for 30 s after such a command a lagging
+    entity state is ignored.
+    Also remembers when the appliance was switched off by someone else (see (5)).
+    """
+    now = datetime.datetime.now()
+    if (now - inst.last_command_time).total_seconds() < 30:
+        return
+    is_on = _get_state(inst.appliance_switch) == "on"
+    if is_on and not inst.was_on:
+        inst.switched_on_time = now
+        inst.was_on = True
+    elif not is_on and inst.was_on:
+        inst.daily_run_time += (now - inst.switched_on_time).total_seconds()
+        inst.was_on = False
+        # switched off by someone else (e.g. thermostat automation)
+        inst.external_off_time = now
+
+
+def _really_exporting() -> bool:
+    """
+    CHANGE 2026-12-06 (1)(2): True if the grid export MEASURED over the last minute
+    (raw average, before any history adjustment) is above EXPORT_THRESHOLD_W.
+    Small residual export of a zero-export battery controller does not count:
+    the battery is then still taking the surplus.
+    """
+    return PvExcessControl.last_raw_export_avg > EXPORT_THRESHOLD_W
+
+
+def _run_time_seconds(inst) -> float:
+    """
+    CHANGE 2026-12-06 (4): runtime today in seconds, including the current on-period.
+    """
+    if inst.was_on:
+        return inst.daily_run_time + (
+            datetime.datetime.now() - inst.switched_on_time
+        ).total_seconds()
+    return inst.daily_run_time
+
+
 @time_trigger("cron(0 0 * * *)")
 def reset_midnight():
     log.info("Resetting 'switched_on_today' instance variables.")
@@ -200,7 +348,9 @@ def reset_midnight():
         inst.enforce_minimum_run = False
         inst.daily_run_time = 0
         # If appliance is on at reset time, also reset switched_on_time
-        if _get_state(inst.appliance_switch) == "on":
+        # CHANGE 2026-12-06 (4): keep was_on in step with the real state
+        inst.was_on = _get_state(inst.appliance_switch) == "on"
+        if inst.was_on:
             inst.switched_on_time = datetime.datetime.now()
 
 
@@ -215,7 +365,8 @@ def enforce_runtime():
 
     for e in PvExcessControl.instances.copy().values():
         inst = e["instance"]
-        run_time_min = inst.daily_run_time / 60
+        # CHANGE 2026-12-06 (4): includes the current on-period
+        run_time_min = _run_time_seconds(inst) / 60
         remaining_runtime = inst.appliance_minimum_run_time - run_time_min
         runtime_deadline = datetime.datetime.combine(
             now.date(), inst.appliance_runtime_deadline
@@ -254,7 +405,7 @@ def pv_excess_control(
     home_battery_level,
     min_home_battery_level,
     min_home_battery_level_start,
-    zero_feed_in,
+    zero_feed,
     zero_feed_in_load,
     zero_feed_in_level,
     dynamic_current_appliance,
@@ -300,7 +451,7 @@ def pv_excess_control(
         home_battery_level,
         min_home_battery_level,
         min_home_battery_level_start,
-        zero_feed_in,
+        zero_feed,
         zero_feed_in_load,
         zero_feed_in_level,
         dynamic_current_appliance,
@@ -362,8 +513,13 @@ class PvExcessControl:
     #  NOTE: Should be slightly negative, to compensate for inaccurate power corrections
     #  WARNING: Do net set this to more than 0, otherwise some devices with dynamic current control will abruptly get switched off in some
     #  situations.
-    min_excess_power = -10
+    # CHANGE 2026-10-31 (6): was -10 W; -100 W avoids switching off on short dips
+    min_excess_power = -100
     on_time_counter = 0
+    # CHANGE 2026-10-31 (1): last valid battery level, used if the sensor is unavailable
+    last_battery_level = None
+    # CHANGE 2026-12-06 (1)(2): measured export of the last full minute (W), never adjusted
+    last_raw_export_avg = 0
 
     def __init__(
         self,
@@ -375,7 +531,7 @@ class PvExcessControl:
         home_battery_level,
         min_home_battery_level,
         min_home_battery_level_start,
-        zero_feed_in,
+        zero_feed,
         zero_feed_in_load,
         zero_feed_in_level,
         dynamic_current_appliance,
@@ -427,7 +583,7 @@ class PvExcessControl:
         PvExcessControl.min_home_battery_level_start = bool(
             min_home_battery_level_start
         )
-        PvExcessControl.zero_feed_in = bool(zero_feed_in)
+        PvExcessControl.zero_feed = bool(zero_feed)
         PvExcessControl.zero_feed_in_load = zero_feed_in_load
         PvExcessControl.zero_feed_in_level = float(zero_feed_in_level)
 
@@ -463,6 +619,10 @@ class PvExcessControl:
             inst.current_interval_counter = 0
             inst.switched_on_time = datetime.datetime.now()
             inst.daily_run_time = 0
+            # CHANGE 2026-12-06 (4)(5): runtime tracking from the real switch state
+            inst.was_on = _get_state(inst.appliance_switch) == "on"
+            inst.last_command_time = datetime.datetime.min
+            inst.external_off_time = datetime.datetime.min
             inst.trigger_factory()
             PvExcessControl.instances[inst.automation_id] = {
                 "instance": inst,
@@ -503,6 +663,24 @@ class PvExcessControl:
             # this is for determining which devices can be switched on
             instances = []
             switched_off_appliance_to_switch_on_higher_prioritized_one = False
+
+            # CHANGE 2026-12-06 (4): update runtimes from the real switch states
+            for e in PvExcessControl.instances.copy().values():
+                _track_runtime(e["instance"])
+
+            # CHANGE 2026-10-31 (1): battery level read once per cycle, never None
+            home_battery_level = _read_battery_level()
+            # CHANGE 2026-10-31 (3): force-charge decision made once per cycle,
+            # instead of once per appliance (which also switched appliances off repeatedly)
+            force_charge = False
+            if home_battery_level < PvExcessControl.min_home_battery_level:
+                # CHANGE 2026-10-31 (2): only used as fallback, averaged over 60 min instead of 6
+                window = FALLBACK_LOAD_WINDOW_MIN
+                cycle_avg_load = int(
+                    sum(PvExcessControl.load_history[-window:]) / max(1, window)
+                )
+                force_charge = self._force_charge_battery(cycle_avg_load)
+
             for a_id, e in PvExcessControl.instances.copy().items():
                 inst = e["instance"]
                 inst.switch_interval_counter += 1
@@ -516,40 +694,53 @@ class PvExcessControl:
                 # This gets set by enforce_runtime() if daily run time was not sufficient to reach expected deadline
                 # and forces the appliance on no matter what until minimum runtime is met
                 if inst.enforce_minimum_run:
-                    # If we aren't on, then turn on
-                    if _get_state(inst.appliance_switch) != "on":
-                        self.switch_on(inst)
-                        log.info(
-                            f"{inst.log_prefix} Switched on appliance to meet minimum runtime."
-                        )
-
-                    # Update runtime
-                    run_time = (
-                        inst.daily_run_time
-                        + (
-                            datetime.datetime.now() - inst.switched_on_time
-                        ).total_seconds()
-                    ) / 60
+                    # CHANGE 2026-12-06 (4): runtime from the real switch state
+                    run_time = _run_time_seconds(inst) / 60
+                    is_on = _get_state(inst.appliance_switch) == "on"
                     log.debug(
                         f"{inst.log_prefix} Appliance has run for {run_time:.1f} minutes (min: {inst.appliance_minimum_run_time}, max: {inst.appliance_maximum_run_time})."
                     )
 
-                    if run_time > inst.appliance_minimum_run_time:
-                        log.info(
-                            f"{inst.log_prefix} Minimum runtime met, turning off appliance."
-                        )
-                        # Try to switch off appliance
-                        power_consumption = self.switch_off(inst)
-
-                        # If the device turned off, disable enforced running
-                        if power_consumption > 0:
+                    if run_time >= inst.appliance_minimum_run_time:
+                        if not is_on:
                             inst.enforce_minimum_run = False
+                        else:
+                            log.info(
+                                f"{inst.log_prefix} Minimum runtime met, turning off appliance."
+                            )
+                            # Try to switch off appliance
+                            power_consumption = self.switch_off(inst)
+
+                            # If the device turned off, disable enforced running
+                            if power_consumption > 0:
+                                inst.enforce_minimum_run = False
+
+                    elif not is_on:
+                        # CHANGE 2026-12-06 (5): if someone else (e.g. the thermostat
+                        # automation) switched the appliance off, wait at least the
+                        # off interval before switching it on again
+                        off_minutes = (
+                            datetime.datetime.now() - inst.external_off_time
+                        ).total_seconds() / 60
+                        if off_minutes < inst.appliance_switch_off_interval:
+                            log.info(
+                                f"{inst.log_prefix} Switched off externally {off_minutes:.1f} min ago, "
+                                f"waiting {inst.appliance_switch_off_interval} min before enforcing minimum runtime again."
+                            )
+                        else:
+                            self.switch_on(inst)
+                            # CHANGE 2026-12-06 (2): start the switch interval, like every other switch-on
+                            inst.switch_interval_counter = 0
+                            inst.current_interval_counter = 0
+                            log.info(
+                                f"{inst.log_prefix} Switched on appliance to meet minimum runtime."
+                            )
 
                     continue
 
                 # calculate average load power
                 # TODO - load history should be configurable, as it is not dependent of appliance switch interval
-                # for now as "beta", I'm setting it as appliance_switch_in
+                # for now as "beta", I'm setting it as appliance_switch
 
                 avg_load_power = int(
                     sum(PvExcessControl.load_history[-inst.appliance_switch_interval :])
@@ -558,12 +749,7 @@ class PvExcessControl:
                 log.debug(f"{inst.log_prefix} Avg_load_power: {avg_load_power}).")
 
                 # check min bat lvl and decide whether to regard export power or solar power minus load power
-                if PvExcessControl.home_battery_level is None:
-                    home_battery_level = 100
-                else:
-                    home_battery_level = _get_num_state(
-                        PvExcessControl.home_battery_level
-                    )
+                # (home_battery_level and force_charge are determined once per cycle above)
                 if (
                     home_battery_level >= PvExcessControl.min_home_battery_level
                     and PvExcessControl.min_home_battery_level_start
@@ -594,7 +780,7 @@ class PvExcessControl:
 
                 elif (
                     home_battery_level >= PvExcessControl.min_home_battery_level
-                    or not self._force_charge_battery(avg_load_power)
+                    or not force_charge
                 ):
                     # home battery charge is high enough to direct solar power to appliances, if solar power is higher than load power
                     # calc avg based on pv excess (solar power - load power) according to specified window
@@ -659,7 +845,7 @@ class PvExcessControl:
                 # Prevent the appliance from turning on if it already run its maximum daily runtime
                 if (
                     inst.appliance_maximum_run_time > 0
-                    and (inst.daily_run_time / 60) > inst.appliance_maximum_run_time
+                    and (_run_time_seconds(inst) / 60) > inst.appliance_maximum_run_time
                 ):
                     log.debug(
                         f"{inst.log_prefix} Appliance has already run its maximum daily runtime, not turning on"
@@ -670,12 +856,7 @@ class PvExcessControl:
                 # Determine if appliance can be turned on or current can be increased
                 if _get_state(inst.appliance_switch) == "on":
                     # check if current of appliance can be increased
-                    run_time = (
-                        inst.daily_run_time
-                        + (
-                            datetime.datetime.now() - inst.switched_on_time
-                        ).total_seconds()
-                    )
+                    run_time = _run_time_seconds(inst)  # CHANGE 2026-12-06 (4)
                     log.debug(
                         f"{inst.log_prefix} Appliance is already switched on and has run for {(run_time / 60):.1f} minutes."
                     )
@@ -696,7 +877,7 @@ class PvExcessControl:
                             )
                         else:
                             actual_current = round(
-                                _get_num_state(inst.actual_power)
+                                _appliance_power(inst)
                                 / (PvExcessControl.grid_voltage * inst.phases),
                                 1,
                             )
@@ -801,7 +982,7 @@ class PvExcessControl:
                         avg_excess_power >= defined_power
                         or (inst.appliance_priority > 1000 and avg_excess_power > 0)
                         or self._force_minimum_runtime(
-                            inst, (inst.daily_run_time / 60), avg_excess_power
+                            inst, (_run_time_seconds(inst) / 60), avg_excess_power
                         )
                         or (
                             avg_excess_power
@@ -880,16 +1061,7 @@ class PvExcessControl:
                 if _get_state(inst.appliance_switch) == "on":
                     # check if inst.appliance_priority > 1000 and switching of will cause excess. In that case keep it on
                     if inst.appliance_priority > 1000:
-                        if inst.actual_power is None:
-                            allowed_excess_power_consumption = (
-                                inst.defined_current
-                                * PvExcessControl.grid_voltage
-                                * inst.phases
-                            )
-                        else:
-                            allowed_excess_power_consumption = _get_num_state(
-                                inst.actual_power
-                            )
+                        allowed_excess_power_consumption = _appliance_power(inst)
                     # 07.03.2025 elif inst.dynamic_current_appliance:
                     #    allowed_excess_power_consumption = (
                     #        inst.defined_current
@@ -901,13 +1073,9 @@ class PvExcessControl:
                         allowed_excess_power_consumption = 0
 
                     # Check if appliance already run its maximum runtime and if so, turn it off
-                    # TODO: this approach does not work when the appliance gets switched on manually, outside of this automation
-                    run_time = (
-                        inst.daily_run_time
-                        + (
-                            datetime.datetime.now() - inst.switched_on_time
-                        ).total_seconds()
-                    ) / 60
+                    # CHANGE 2026-12-06 (4): runtime is tracked from the real switch state,
+                    # so this now also works when the appliance was switched on manually
+                    run_time = _run_time_seconds(inst) / 60
                     log.debug(
                         f"{inst.log_prefix} Appliance is on, and it has run for {run_time:.1f} out of maximum {inst.appliance_maximum_run_time:.1f} minutes"
                     )
@@ -929,14 +1097,7 @@ class PvExcessControl:
 
                     # Note that we add the current appliance usage to the appliance excess power, because we want to continue
                     # running if the current appliance is only partially using excess power
-                    if inst.actual_power is None:
-                        power_consumption = (
-                            inst.defined_current
-                            * PvExcessControl.grid_voltage
-                            * inst.phases
-                        )
-                    else:
-                        power_consumption = _get_num_state(inst.actual_power)
+                    power_consumption = _appliance_power(inst)
                     appliance_excess_power = avg_excess_power + power_consumption
 
                     # Check if we don't have enough excess power and if we aren't trying to meet a minimum run time --> Turn off
@@ -972,7 +1133,7 @@ class PvExcessControl:
                                 )
                             else:
                                 actual_current = round(
-                                    _get_num_state(inst.actual_power)
+                                    _appliance_power(inst)
                                     / (PvExcessControl.grid_voltage * inst.phases),
                                     1,
                                 )
@@ -1117,14 +1278,7 @@ class PvExcessControl:
             for e in PvExcessControl.instances.values():
                 inst = e["instance"]
                 if _get_state(inst.appliance_switch) == "on":
-                    if inst.actual_power is None:
-                        power_consumption = (
-                            inst.defined_current
-                            * PvExcessControl.grid_voltage
-                            * inst.phases
-                        )
-                    else:
-                        power_consumption = _get_num_state(inst.actual_power)
+                    power_consumption = _appliance_power(inst)
 
                     current_appliance_pwr_load = (
                         current_appliance_pwr_load + power_consumption
@@ -1146,6 +1300,9 @@ class PvExcessControl:
                 # load_pwr = pv_pwr + import_export
                 export_pwr = abs(min(0, import_export))
                 excess_pwr = -import_export
+                # CHANGE 2026-10-31 (1): pv_power may be unavailable
+                if pv_power_state is None:
+                    raise Exception(f"{PvExcessControl.pv_power} is unavailable.")
                 load_pwr = (
                     int(pv_power_state) - excess_pwr - int(current_appliance_pwr_load)
                 )
@@ -1174,7 +1331,7 @@ class PvExcessControl:
                 ## only applicable if not exporting to grid. likely to have separate sensors and export_pwr_state must be 0
                 ## 300 pv_power_state - load < 300 given there's always some hedge between production and current load when batteries are 100%
                 if (
-                    PvExcessControl.zero_feed_in
+                    PvExcessControl.zero_feed
                     and (
                         (
                             home_battery_level is not None
@@ -1204,12 +1361,9 @@ class PvExcessControl:
                             PvExcessControl.solar_production_forecast, return_on_error=0
                         )
                         # Calculate remaining overall load power usage until sunset, assuming current load
-                        sunset_string = _get_state(PvExcessControl.time_of_sunset)
-                        sunset_time = datetime.datetime.fromisoformat(sunset_string)
-                        time_now = datetime.datetime.now(datetime.timezone.utc)
-                        time_of_sunset = (sunset_time - time_now).total_seconds() / (
-                            60 * 60
-                        )
+                        time_of_sunset = _hours_to_sunset()
+                        if time_of_sunset is None or time_of_sunset <= 0:
+                            raise Exception("time of sunset unavailable or passed")
                         # Calc values based on separate sensors
                         remaining_usage = time_of_sunset * load_power_state / 1000
                         ## todo create variable for power factor (1.2) to deal with non-linear PV production towards dusk
@@ -1242,6 +1396,10 @@ class PvExcessControl:
         # log.debug(f'PV Excess (PV Power - Load Power) History Buffer: {PvExcessControl.pv_history_buffer}')
 
         if PvExcessControl.on_time_counter % 6 == 0:
+            # CHANGE 2026-10-31 (1): if every reading in this minute failed, skip instead of dividing by zero
+            if not PvExcessControl.pv_history_buffer:
+                log.warning("No valid power readings in the last minute, history not updated.")
+                return
             # enforce max. 60 minute length of history
             if len(PvExcessControl.export_history) >= 60:
                 PvExcessControl.export_history.pop(0)
@@ -1263,6 +1421,7 @@ class PvExcessControl:
                 / len(PvExcessControl.load_history_buffer)
             )
             # add avg to history
+            PvExcessControl.last_raw_export_avg = export_avg  # CHANGE 2026-12-06 (1)(2)
             PvExcessControl.export_history.append(export_avg)
             PvExcessControl.pv_history.append(excess_avg)
             PvExcessControl.load_history.append(load_avg)
@@ -1321,7 +1480,11 @@ class PvExcessControl:
             )
         elif _turn_on(inst.appliance_switch):
             inst.switched_on_today = True
-            inst.switched_on_time = datetime.datetime.now()
+            # CHANGE 2026-12-06 (4): only start a new on-period if it was really off
+            if not inst.was_on:
+                inst.switched_on_time = datetime.datetime.now()
+                inst.was_on = True
+            inst.last_command_time = datetime.datetime.now()
 
     def switch_off(self, inst) -> float:
         """
@@ -1349,20 +1512,28 @@ class PvExcessControl:
         else:
             # switch off
             # get last power consumption
-            if inst.actual_power is None:
-                power_consumption = (
-                    inst.defined_current * PvExcessControl.grid_voltage * inst.phases
-                )
-            else:
-                power_consumption = _get_num_state(inst.actual_power)
+            power_consumption = _appliance_power(inst)
             log.debug(
                 f"{inst.log_prefix} Current power consumption: {power_consumption} W"
             )
+            # CHANGE 2026-12-06 (1): freed power only shows up as export if it is
+            # solar powered (not grid/battery) AND the battery cannot take it, i.e. we
+            # are really exporting right now. Otherwise the freed PV goes into the battery
+            # and adding it to the export history would create phantom export.
+            # pv_history = PV - house load (incl. this appliance), last minute.
+            excess_now = PvExcessControl.pv_history[-1]
+            solar_share = max(0, min(power_consumption, power_consumption + excess_now))
+            if not _really_exporting():
+                solar_share = 0
             # switch off appliance
             _turn_off(inst.appliance_switch)
-            inst.daily_run_time += (
-                datetime.datetime.now() - inst.switched_on_time
-            ).total_seconds()
+            # CHANGE 2026-12-06 (4): count the on-period only if it was really on
+            if inst.was_on:
+                inst.daily_run_time += (
+                    datetime.datetime.now() - inst.switched_on_time
+                ).total_seconds()
+                inst.was_on = False
+            inst.last_command_time = datetime.datetime.now()
             log.info(f"{inst.log_prefix} Switched off appliance.")
             log.info(
                 f"{inst.log_prefix} Appliance has run for {(inst.daily_run_time / 60):.1f} minutes"
@@ -1372,9 +1543,10 @@ class PvExcessControl:
             inst.current_interval_counter = 0
             # "restart" history by adding defined power to each history value within the specified time frame
             log.info(
-                f"{inst.log_prefix} Adjusting power history by {power_consumption}W due to appliance switch off"
+                f"{inst.log_prefix} Adjusting power history by {power_consumption}W "
+                f"(export history by solar share {solar_share}W) due to appliance switch off"
             )
-            self._adjust_pwr_history(inst, power_consumption)
+            self._adjust_pwr_history(inst, power_consumption, solar_share)
             return power_consumption
 
     def automation_activated(self, a_id, s_enabled):
@@ -1403,12 +1575,16 @@ class PvExcessControl:
             return False
         return True
 
-    def _adjust_pwr_history(self, inst, value):
-        log.debug(f"Adjusting power history by {value}.")
-        if not (PvExcessControl.zero_feed_in):
+    def _adjust_pwr_history(self, inst, value, export_value=None):
+        # CHANGE 2026-12-06 (1): export history can be adjusted by a different
+        # (smaller) value than the PV excess history, see switch_off()
+        if export_value is None:
+            export_value = value
+        log.debug(f"Adjusting power history by {value} (export by {export_value}).")
+        if not (PvExcessControl.zero_feed):
             log.debug(f"Export history: {PvExcessControl.export_history}")
             PvExcessControl.export_history[-inst.appliance_switch_interval :] = [
-                max(0, x + value)
+                max(0, x + export_value)
                 for x in PvExcessControl.export_history[
                     -inst.appliance_switch_interval :
                 ]
@@ -1425,7 +1601,7 @@ class PvExcessControl:
             f"Adjusted PV Excess (solar power - load power) history: {PvExcessControl.pv_history}"
         )
 
-    def _force_charge_battery(self, avg_load_power, kwh_offset: float = 2):
+    def _force_charge_battery(self, avg_load_power, kwh_offset: float = FORCE_CHARGE_MARGIN_KWH):
         """
         Calculates if the remaining solar power forecast is enough to ensure the specified min. home battery level is reached at the end
         of the day.
@@ -1438,20 +1614,31 @@ class PvExcessControl:
         #        )
         if PvExcessControl.home_battery_level is None:
             return False
-        sunset_string = _get_state(PvExcessControl.time_of_sunset)
-        sunset_time = datetime.datetime.fromisoformat(sunset_string)
-        time_now = datetime.datetime.now(datetime.timezone.utc)
-        time_of_sunset = (sunset_time - time_now).total_seconds() / (60 * 60)
-        # Calc values based on separate sensors
-        remaining_usage = time_of_sunset * avg_load_power / 1000
+        # CHANGE 2026-12-06 (3): at night (after today's sunset, and also after midnight
+        # until sunrise) there is no PV to reserve for the battery -> no force charge
+        # (at night it only switched appliances off)
+        if _hours_to_sunset() == 0 or _get_state("sun.sun") == "below_horizon":
+            log.debug("Force battery charge not evaluated: sun is down.")
+            return False
+        # CHANGE 2026-10-31 (2): expected house use from the consumption profile,
+        # fallback: average load (60 min) x hours until sunset
+        remaining_usage = _expected_usage_until_sunset()
+        usage_source = "profile"
+        if remaining_usage is None:
+            time_of_sunset = _hours_to_sunset()
+            if time_of_sunset is None:
+                time_of_sunset = 0  # CHANGE 2026-10-31 (1): unknown sunset -> ignore house usage
+            remaining_usage = max(0, time_of_sunset) * avg_load_power / 1000
+            usage_source = f"fallback {FALLBACK_LOAD_WINDOW_MIN} min avg load {avg_load_power} W"
 
-        log.debug(f"_force_charge_battery remaining_usage: {remaining_usage}")
+        log.debug(f"_force_charge_battery remaining_usage: {remaining_usage:.2f} kWh ({usage_source})")
 
+        # CHANGE 2026-10-31 (2): energy needed to reach the minimum level, not 100 %
         capacity = PvExcessControl.home_battery_capacity
-        remaining_capacity = capacity - (
-            0.01
-            * capacity
-            * _get_num_state(PvExcessControl.home_battery_level, return_on_error=0)
+        remaining_capacity = (
+            capacity
+            * max(0, PvExcessControl.min_home_battery_level - _read_battery_level())
+            / 100
         )
         remaining_forecast = _get_num_state(
             PvExcessControl.solar_production_forecast, return_on_error=0
@@ -1469,8 +1656,36 @@ class PvExcessControl:
                 )
             ).items():
                 inst = e["instance"]
-                if _get_state(inst.appliance_switch) == "on":
-                    self.switch_off(inst)
+                # CHANGE 2026-12-06 (2): never switch off an appliance that is running
+                # to meet its minimum runtime (enforce block would switch it on again)
+                if inst.enforce_minimum_run:
+                    continue
+                if _get_state(inst.appliance_switch) != "on":
+                    continue
+                window = max(1, inst.appliance_switch_interval)
+                avg_pv_excess = sum(PvExcessControl.pv_history[-window:]) / window
+                # CHANGE 2026-12-06 (2): still really exporting (measured, not the adjusted
+                # history) with the appliance running -> it does not take any charge away
+                # from the battery, keep it on
+                if _really_exporting():
+                    log.debug(
+                        f"{inst.log_prefix} Force charge: still exporting {PvExcessControl.last_raw_export_avg} W, keeping appliance on."
+                    )
+                    continue
+                # CHANGE 2026-12-06 (2): same rule as the normal switch-off check: keep it on
+                # while it is partly solar powered and needed for its minimum runtime.
+                # Otherwise the minimum-runtime switch-on and this switch-off fight each other.
+                if self._force_minimum_runtime(
+                    inst,
+                    _run_time_seconds(inst) / 60,
+                    avg_pv_excess + _appliance_power(inst),
+                ):
+                    log.debug(
+                        f"{inst.log_prefix} Force charge: appliance partly solar powered and needed "
+                        f"for its minimum runtime, keeping it on."
+                    )
+                    continue
+                self.switch_off(inst)
             return True
         else:
             log.debug(
@@ -1510,10 +1725,9 @@ class PvExcessControl:
             remaining_forecast = 0
 
         # Calculate remaining overall load power usage until sunset, assuming current load
-        sunset_string = _get_state(PvExcessControl.time_of_sunset)
-        sunset_time = datetime.datetime.fromisoformat(sunset_string)
-        time_now = datetime.datetime.now(datetime.timezone.utc)
-        time_of_sunset = (sunset_time - time_now).total_seconds() / (60 * 60)
+        time_of_sunset = _hours_to_sunset()
+        if time_of_sunset is None:
+            return False  # CHANGE 2026-10-31 (1): cannot judge without sunset time
         try:
             if PvExcessControl.import_export_power:
                 # Calc values based on combined import/export power sensor
@@ -1522,10 +1736,14 @@ class PvExcessControl:
             else:
                 # Calc values based on separate sensors
                 load_power = _get_num_state(PvExcessControl.load_power)
-        except Exception:
+        except Exception as e:
+            # CHANGE 2026-10-31 (8): message was missing the f-prefix and the exception
             log.error(
-                "Could not get the current load power, using default of 500 - {e}"
+                f"Could not get the current load power, using default of 500 - {e}"
             )
+            load_power = 500
+        # CHANGE 2026-10-31 (1): a sensor returning None does not raise above
+        if load_power is None:
             load_power = 500
         remaining_usage = time_of_sunset * load_power / 1000
         remaining_power = remaining_forecast - remaining_usage
@@ -1573,11 +1791,6 @@ class PvExcessControl:
                 continue
             if _get_state(inst.appliance_switch) != "on":
                 continue
-            if inst.actual_power is None:
-                pwr_reducible += (
-                    inst.defined_current * PvExcessControl.grid_voltage * inst.phases
-                )
-            else:
-                pwr_reducible += _get_num_state(inst.actual_power)
+            pwr_reducible += _appliance_power(inst)
 
         return pwr_reducible

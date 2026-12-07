@@ -257,7 +257,7 @@ blueprint:
       selector:
         boolean:
 
-    zero_feed_in:
+    zero_feed:
       name: "Zero Feed In"
       description: >
         If you have a zero feed in installation use solar production forecast
@@ -301,7 +301,7 @@ blueprint:
 
         **[NOTE]**
 
-        - **zero_feed_in** must be activated
+        - **zero_feed** must be activated
       default: 300
       selector:
         number:
@@ -323,7 +323,7 @@ blueprint:
 
         **[NOTE]**
 
-        - **zero_feed_in** must be activated
+        - **zero_feed** must be activated
         - value must be set if home battery is installed
       default: 99
       selector:
@@ -385,7 +385,7 @@ blueprint:
       name: "Solar production forecast current hour (Solcast or Forecast.Solar)"
       description: >
         Sensor showing the solar forecast for the current hour (in kWh).
-        Will be used in case Zero_feed_in is active, to have a better
+        Will be used in case Zero_feed is active, to have a better
         estimation of available PV power to be redirected to appliances.
         **[WARNING]**
 
@@ -394,7 +394,7 @@ blueprint:
 
         **[NOTE]**
 
-        - If you do not have zero_feed_in option enabled (you're exporting
+        - If you do not have zero_feed option enabled (you're exporting
         excess power to grid), leave this field empty.
 
       default:
@@ -734,7 +734,7 @@ triggers:
     event: start
 
 action:
-  - service: pyscript.pv_excess_control
+  - action: "{{ 'pyscript.pv_excess_control' }}"
     data:
       automation_id: !input automation_id
       appliance_priority: !input appliance_priority
@@ -744,7 +744,7 @@ action:
       home_battery_level: !input home_battery_level
       min_home_battery_level: !input min_home_battery_level
       min_home_battery_level_start: !input min_home_battery_level_start
-      zero_feed_in: !input zero_feed_in
+      zero_feed: !input zero_feed
       zero_feed_in_load: !input zero_feed_in_load
       zero_feed_in_level: !input zero_feed_in_level
       dynamic_current_appliance: !input dynamic_current_appliance
