@@ -992,9 +992,9 @@ class PvExcessControl:
                     if (
                         avg_excess_power >= defined_power
                         or (inst.appliance_priority > 1000 and avg_excess_power > 0)
-                        or self._force_minimum_runtime(
-                            inst, (_run_time_seconds(inst) / 60), avg_excess_power
-                        )
+                        # CHANGE 2026-12-08 (2): no early minimum-runtime switch-on; the
+                        # minimum runtime is only enforced at the latest start before the
+                        # deadline (enforce_runtime)
                         or (
                             avg_excess_power
                             >= int(defined_power * inst.min_solar_percent)
@@ -1111,14 +1111,12 @@ class PvExcessControl:
                     power_consumption = _appliance_power(inst)
                     appliance_excess_power = avg_excess_power + power_consumption
 
-                    # Check if we don't have enough excess power and if we aren't trying to meet a minimum run time --> Turn off
+                    # Check if we don't have enough excess power --> Turn off
+                    # CHANGE 2026-12-08 (2): no early minimum-runtime keep-on (see above)
                     if (
                         avg_excess_power
                         < PvExcessControl.min_excess_power
                         - allowed_excess_power_consumption
-                        and not self._force_minimum_runtime(
-                            inst, run_time, appliance_excess_power
-                        )
                     ):
                         if avg_excess_power < PvExcessControl.min_excess_power:
                             log.debug(
@@ -1673,27 +1671,12 @@ class PvExcessControl:
                     continue
                 if _get_state(inst.appliance_switch) != "on":
                     continue
-                window = max(1, inst.appliance_switch_interval)
-                avg_pv_excess = sum(PvExcessControl.pv_history[-window:]) / window
                 # CHANGE 2026-12-06 (2): still really exporting (measured, not the adjusted
                 # history) with the appliance running -> it does not take any charge away
                 # from the battery, keep it on
                 if _really_exporting():
                     log.debug(
                         f"{inst.log_prefix} Force charge: still exporting {PvExcessControl.last_raw_export_avg} W, keeping appliance on."
-                    )
-                    continue
-                # CHANGE 2026-12-06 (2): same rule as the normal switch-off check: keep it on
-                # while it is partly solar powered and needed for its minimum runtime.
-                # Otherwise the minimum-runtime switch-on and this switch-off fight each other.
-                if self._force_minimum_runtime(
-                    inst,
-                    _run_time_seconds(inst) / 60,
-                    avg_pv_excess + _appliance_power(inst),
-                ):
-                    log.debug(
-                        f"{inst.log_prefix} Force charge: appliance partly solar powered and needed "
-                        f"for its minimum runtime, keeping it on."
                     )
                     continue
                 self.switch_off(inst)
@@ -1704,81 +1687,6 @@ class PvExcessControl:
                 f"{kwh_offset=} kWh | {remaining_usage=} kWh "
             )
             return False
-
-    def _force_minimum_runtime(self, inst, current_run_time, avg_excess_power):
-        """
-        Calculates if the appliance should be force turned on in case the remaining solar production forecast is not fully sufficient to run loads and
-        the appliance ran for appliance_minimum_run_time, but there is still some excess production
-        :param inst:        PVExcesscontrol Class instance
-        :return:            True if remaining production is insufficient but there is still some excess power, false otherwise
-        """
-        if inst.appliance_minimum_run_time == 0:
-            return False
-
-        # Calculate remaining appliance power need to meet minimum runtime
-        defined_power = int(
-            inst.defined_current * PvExcessControl.grid_voltage * inst.phases
-        )
-        projected_future_power_usage = (
-            -1
-            * (
-                defined_power
-                * ((current_run_time - inst.appliance_minimum_run_time) / 60)
-            )
-            / 1000
-        )
-
-        if PvExcessControl.solar_production_forecast:
-            remaining_forecast = _get_num_state(
-                PvExcessControl.solar_production_forecast, return_on_error=0
-            )
-        else:
-            remaining_forecast = 0
-
-        # Calculate remaining overall load power usage until sunset, assuming current load
-        time_of_sunset = _hours_to_sunset()
-        if time_of_sunset is None:
-            return False  # CHANGE 2026-10-31 (1): cannot judge without sunset time
-        try:
-            if PvExcessControl.import_export_power:
-                # Calc values based on combined import/export power sensor
-                import_export = _get_num_state(PvExcessControl.import_export_power)
-                load_power = _get_num_state(PvExcessControl.pv_power) + import_export
-            else:
-                # Calc values based on separate sensors
-                load_power = _get_num_state(PvExcessControl.load_power)
-        except Exception as e:
-            # CHANGE 2026-10-31 (8): message was missing the f-prefix and the exception
-            log.error(
-                f"Could not get the current load power, using default of 500 - {e}"
-            )
-            load_power = 500
-        # CHANGE 2026-10-31 (1): a sensor returning None does not raise above
-        if load_power is None:
-            load_power = 500
-        remaining_usage = time_of_sunset * load_power / 1000
-        remaining_power = remaining_forecast - remaining_usage
-
-        log.debug(
-            f"{inst.log_prefix} ran for {current_run_time:.1f} min out of {inst.appliance_minimum_run_time:.1f} min and the current total load is {load_power:.3f} Kw. Appliance is projected to use {projected_future_power_usage:.3f}kWh to meet minimum runtime. With current load the remaining solar power is {remaining_power:.1f}kWh"
-        )
-
-        if (
-            projected_future_power_usage >= remaining_power
-            and current_run_time < inst.appliance_minimum_run_time
-        ):
-            # If we get here then the appliance is expected to use more
-            # electricity to hit the minimum run time then the solar
-            # production for the rest of the day
-            # So we want to run if there is any excess power, otherwise we
-            # have to run later at night
-            if avg_excess_power > 0:
-                log.debug(
-                    f"{inst.log_prefix} Turning/keeping appliance on to meet minimum runtime as there is some excess power: {avg_excess_power:.3f}kW."
-                )
-                return True
-
-        return False
 
     def calculate_pwr_reducible(self, max_priority):
         """
