@@ -732,6 +732,9 @@ mode: single
 triggers:
   - trigger: homeassistant
     event: start
+  # fired by the pyscript once it is loaded (HA start race, pyscript.reload)
+  - trigger: event
+    event_type: pv_excess_control_loaded
 
 action:
   - action: "{{ 'pyscript.pv_excess_control' }}"

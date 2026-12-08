@@ -354,6 +354,17 @@ def reset_midnight():
             inst.switched_on_time = datetime.datetime.now()
 
 
+# CHANGE 2026-12-08: at HA start the blueprint automations can run before pyscript
+# has loaded this file ("Action pyscript.pv_excess_control not found"), so no
+# appliance gets registered. Announce that the service exists; the blueprint
+# listens for this event and registers again. Also runs after pyscript.reload.
+@time_trigger("startup")
+def announce_loaded():
+    task.sleep(5)
+    log.info("pv_excess_control loaded, asking automations to register.")
+    event.fire("pv_excess_control_loaded")
+
+
 @time_trigger("cron(*/10 * * * *)")
 def enforce_runtime():
     """
